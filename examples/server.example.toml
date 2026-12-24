@@ -1,0 +1,16 @@
+# rustunnel server example
+# start: rustunnel server server.toml
+
+[server]
+# public listen address (ip:port); cert SAN uses this IP
+bind = "0.0.0.0:7443"
+# shared secret, minimum 8 chars; use a long random string in production
+token = "change-me-to-a-long-random-token"
+# directory for cert.der / key.der (auto-generated on first start)
+data_dir = "/opt/rustunnel/data"
+# transport: "ws" (WebSocket over TLS, default) or "raw" (TLS direct)
+transport = "ws"
+# WebSocket upgrade path (used when transport = "ws")
+path = "/ws"
+# optional: HTML/text file served to HTTP probes and non-WebSocket requests
+# decoy_file = "/opt/rustunnel/decoy.html"

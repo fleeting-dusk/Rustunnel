@@ -1,0 +1,7 @@
+/target
+/target-fp
+/dist
+/data
+/client.toml
+/server.toml
+*.log

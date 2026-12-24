@@ -1,0 +1,53 @@
+# rustunnel client example
+# start: rustunnel client client.toml
+
+[client]
+# server address (ip:port). Replace with your VPS address; only an IP is needed, no domain.
+server = "203.0.113.10:7443"
+# must match server.token
+token = "change-me-to-a-long-random-token"
+# sha256 of server cert DER; printed by the server on first start
+# ("server certificate sha256: ...")
+server_fingerprint = "0000000000000000000000000000000000000000000000000000000000000000"
+# must match server transport / path
+transport = "ws"
+path = "/ws"
+
+# Proxies are reverse-style: listeners bind on the server's remote_port,
+# and target connections are made outbound from this client.
+
+# TCP forwarding: server 0.0.0.0:2222 -> client 127.0.0.1:22
+[[proxy]]
+name = "ssh"
+type = "tcp"
+local = "127.0.0.1:22"
+remote_port = 2222
+
+# UDP forwarding: server 0.0.0.0:15353 -> client 127.0.0.1:53
+[[proxy]]
+name = "dns"
+type = "udp"
+local = "127.0.0.1:53"
+remote_port = 15353
+
+# SOCKS5 proxy (no auth): server 0.0.0.0:1080, targets are connected from this client
+[[proxy]]
+name = "socks"
+type = "socks5"
+remote_port = 1080
+
+# HTTP Host routing; multiple http/https entries can share one remote_port
+[[proxy]]
+name = "web"
+type = "http"
+domain = "app.example.com"
+local = "127.0.0.1:8080"
+remote_port = 8088
+
+# HTTPS SNI passthrough routing (TLS is terminated by the local service)
+[[proxy]]
+name = "tls"
+type = "https"
+domain = "secure.example.com"
+local = "127.0.0.1:8443"
+remote_port = 8088
