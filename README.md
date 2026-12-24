@@ -1,4 +1,4 @@
-# rustunnel
+# Rustunnel
 
 个人自用的内网穿透 / 反连代理工具，Rust + tokio 单二进制，体积小、功能完整、性能高。
 
