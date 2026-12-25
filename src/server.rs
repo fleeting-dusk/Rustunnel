@@ -13,6 +13,7 @@ use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 use yamux::{Config as YamuxConfig, Connection, Mode};
 
 use crate::config::ServerConfig;
+use crate::daemon::Control;
 use crate::log::{log_info, log_warn};
 use crate::proto::{self, ControlMsg, HelloAck};
 use crate::{secure, socks5, tls, web, ws, BoxError};
@@ -79,7 +80,7 @@ impl PortRegistry {
     }
 }
 
-pub async fn run(cfg: ServerConfig) -> Result<(), BoxError> {
+pub async fn run(cfg: ServerConfig, control: Control) -> Result<(), BoxError> {
     let data_dir = std::path::Path::new(&cfg.server.data_dir);
     let bind_ip = cfg
         .server
@@ -106,11 +107,13 @@ pub async fn run(cfg: ServerConfig) -> Result<(), BoxError> {
     let listener = TcpListener::bind(&cfg.server.bind)
         .await
         .map_err(|e| format!("bind {}: {e}", cfg.server.bind))?;
+    control.set_listening(&cfg.server.bind);
     log_info!(
         "listening on {} (tls 1.3, transport {})",
         cfg.server.bind,
         tun.transport
     );
+    let mut shutdown = Box::pin(crate::daemon::wait_shutdown(&control));
     loop {
         tokio::select! {
             res = listener.accept() => {
@@ -134,7 +137,7 @@ pub async fn run(cfg: ServerConfig) -> Result<(), BoxError> {
                     }
                 });
             }
-            _ = tokio::signal::ctrl_c() => {
+            _ = &mut shutdown => {
                 log_info!("shutting down");
                 break;
             }

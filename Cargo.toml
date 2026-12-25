@@ -1,6 +1,6 @@
 [package]
 name = "rustunnel"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [features]
@@ -19,6 +19,9 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring
 tokio-util = { version = "0.7.20", default-features = false, features = ["compat"] }
 toml = "1.2.3"
 yamux = "0.14.1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [profile.release]
 opt-level = "s"

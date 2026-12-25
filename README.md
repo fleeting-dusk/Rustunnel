@@ -12,6 +12,7 @@
 - [使用文档](#使用文档)
   - [服务端部署](#服务端部署)
   - [客户端运行](#客户端运行)
+  - [后台运行（守护进程模式）](#后台运行守护进程模式)
   - [代理类型与配置示例](#代理类型与配置示例)
   - [联机游戏示例](#联机游戏示例)
 - [配置参考](#配置参考)
@@ -33,6 +34,7 @@
 - **传输层**：`ws`（TLS 1.3 内跑 WebSocket，默认）或 `raw`（TLS 直连）
 - **安全**：服务端自签证书 + 客户端固定 SHA-256 指纹；`token` 首包 HMAC 认证；内层再套 AES-256-GCM 加密帧（带随机 padding）与会话密钥派生
 - **保活与重连**：控制流 10–20 秒随机抖动心跳；客户端断线指数退避自动重连（0.5s → 3s）
+- **内置后台运行**：client / server 均支持 `start` / `status` / `stop` / `restart`，状态文件 + 仅回环控制通道 + 日志追加写（见[后台运行（守护进程模式）](#后台运行守护进程模式)）
 - **主动探测防护**：明文 HTTP 探针、WS 模式下非合法 WebSocket 升级请求返回可配置的假 nginx 诱饵页；`token` 错误时静默断开
 - **可选 Chrome TLS 指纹**（`chrome-fp` feature）：客户端出站 TLS ClientHello 形状对齐真实 Chrome（GREASE、ECH、X25519MLKEM768 key share、扩展乱序等）
 
@@ -122,15 +124,17 @@ rustunnel client client.toml
 看到下面的日志即连接成功：
 
 ```text
-[rustunnel] connected: session=<会话ID> server_version=0.1.0
+[rustunnel] connected: session=<会话ID> server_version=0.2.0
 ```
 
 此时服务端日志也会出现代理监听信息：
 
 ```text
-[rustunnel] 203.0.113.10:54321 session <会话ID>: client=<主机名> version=0.1.0 proxies=1
+[rustunnel] 203.0.113.10:54321 session <会话ID>: client=<主机名> version=0.2.0 proxies=1
 [rustunnel] proxy ssh: tcp listening on 0.0.0.0:2222
 ```
+
+如需让客户端后台常驻，使用 `rustunnel client start client.toml`，详见[后台运行（守护进程模式）](#后台运行守护进程模式)。
 
 ### 5. 使用
 
@@ -174,6 +178,16 @@ sudo journalctl -u rustunnel -f
 - 如需改传输方式，服务端和客户端必须同时改：`transport = "ws"` 或 `"raw"`；`ws` 模式下 `path` 也必须两边一致。
 - 如默认诱饵页不合适，可在服务端配置 `decoy_file = "/opt/rustunnel/decoy.html"` 指向自定义 HTML/文本文件；文件读取失败会导致服务端启动失败。
 
+也可以不依赖 systemd，直接用内置后台模式运行：
+
+```sh
+/opt/rustunnel/bin/rustunnel server start /opt/rustunnel/server.toml
+/opt/rustunnel/bin/rustunnel server status /opt/rustunnel/server.toml
+/opt/rustunnel/bin/rustunnel server stop /opt/rustunnel/server.toml
+```
+
+后台模式的日志写到 `<config>.log`，开机自启与进程托管仍建议使用 systemd。
+
 ### 客户端运行
 
 Windows：
@@ -197,11 +211,49 @@ Linux / WSL：
 
 后台运行：
 
-- Linux：可自行写一个 systemd 服务运行 `rustunnel client /path/client.toml`，`Restart=always`；
-- Windows：用“任务计划程序”创建登录时启动的任务（程序填 `rustunnel.exe`，参数填 `client "D:\rustunnel\client.toml"`，起始于配置所在目录），或用 NSSM 注册为服务；
+```sh
+rustunnel client start client.toml     # 后台启动并等待就绪
+rustunnel client status client.toml    # 查看状态
+rustunnel client stop client.toml      # 优雅停止
+rustunnel client restart client.toml   # 重启
+```
+
+日志写到 `client.toml.log`，状态文件为 `client.toml.state`。完整说明、退出码与平台差异见[后台运行（守护进程模式）](#后台运行守护进程模式)。
+
+- 旧方式（Linux systemd / Windows 任务计划程序 / NSSM）仍可用于开机自启与进程托管；
 - 停止客户端时，服务端创建的监听会自动回收；重新连接后重新建立。
 
 客户端配置文件也含 `token`，注意不要提交到 Git 或发给不可信的人。
+
+### 后台运行（守护进程模式）
+
+客户端和服务端使用同一套后台生命周期命令：
+
+```text
+rustunnel <server|client> start   <config.toml>
+rustunnel <server|client> status  <config.toml>
+rustunnel <server|client> stop    <config.toml>
+rustunnel <server|client> restart <config.toml>
+```
+
+运行产物（与配置文件同路径前缀）：
+
+- `<config>.state`：JSON 状态文件（`role` / `pid` / `port` / `token` / `started_at` / `log`），Unix 权限 `0600`，正常退出时删除；含本机控制 token，不要外传；
+- `<config>.log`：守护进程 stdout / stderr 追加写，日志中不输出 token；
+- 控制通道仅监听 `127.0.0.1` 的随机端口，使用随机 token 认证，只支持查询状态和停止，不是远程管理接口。
+
+常用行为：
+
+- `start`：校验配置后脱离终端启动后台进程，最多等待 5 秒确认控制通道就绪，输出 pid 与日志路径；重复启动报 `already running`；`start` 成功只代表守护进程就绪，隧道连接状态看 `status` 的 `phase`。
+- `status`：运行中退出码 `0`，输出 pid、uptime、`phase`、`session`、`listen`、`last_error`、`reconnects`、`log`；未运行或清理陈旧 state 后退出码 `3`。
+- `stop`：通知守护进程优雅退出并释放端口，最多等待 5 秒；本来未运行也返回 `0`（幂等）；进程异常残留的 state 会被自动清理。
+- `restart`：`stop` 后重新 `start`。
+- `phase`：server 为 `starting` → `listening`；client 为 `starting` → `connecting` → `connected` → `reconnecting` → `connecting` …
+- 前台命令 `rustunnel client <toml>` / `rustunnel server <toml>` 行为不变，`Ctrl+C`（Unix 下还包括 `SIGTERM`）可优雅退出。
+- 后台模式下请在配置里使用绝对路径：子进程工作目录继承自执行 `start` 时的目录。
+- 开机自启：Linux 建议继续用 systemd 前台运行（`ExecStart=... client /path/client.toml`、`Restart=always`），不要用 systemd 托管 `start`；Windows 可用任务计划程序在登录时运行 `rustunnel.exe client start "<绝对路径>"`。
+
+完整设计、安全边界与验收记录见 [`docs/daemon-mode.md`](docs/daemon-mode.md)。
 
 ### 代理类型与配置示例
 
@@ -423,7 +475,7 @@ ufw allow 34197/udp
 
 ## 运行日志与排障
 
-日志输出：普通日志 `[rustunnel] ...` 到 stdout，警告 `[rustunnel] WARN ...` 到 stderr；systemd 部署用 `journalctl -u rustunnel -f` 查看。
+日志输出：前台运行时普通日志 `[rustunnel] ...` 到 stdout，警告 `[rustunnel] WARN ...` 到 stderr；systemd 部署用 `journalctl -u rustunnel -f` 查看。后台模式（`start` / `restart`）的日志追加写到 `<config>.log`，可用 `rustunnel <role> status <config>` 查看日志路径。
 
 常见现象与处理：
 
@@ -441,6 +493,10 @@ ufw allow 34197/udp
 | 本地服务能访问但通过隧道超时 | 检查 VPS `ufw status` 和云厂商安全组；确认服务端日志出现对应外网监听；检查两端 `transport`/`path` 配置 |
 | 配置解析报错 `error: parse ...` / `read ...` | TOML 语法错误或文件路径不对；按提示检查 `token`（至少 8 字符）、必填字段和 `bind` 的 `ip:port` 格式 |
 | 启动报错 `server.token is too short` / `client.token is too short` | 两端 `token` 至少 8 个字符，且必须完全一致 |
+| 后台 `start` 报 `already running` | 该配置路径已有守护进程；先 `rustunnel <role> status <config>` / `stop <config>`，或使用另一份配置文件 |
+| 后台 `start` 报 `child exited during startup` / `did not become ready within 5s` | 查看提示的 `<config>.log`：常见原因是端口被占用、配置文件不可读或权限不足 |
+| 后台命令报 `state file ... belongs to ..., not ...` | `<config>.state` 记录的是另一角色（client/server）；为两端使用不同配置文件，或确认后清理该 state 文件 |
+| 后台 `status` 报 `not running (removed stale state, pid ...)` | 守护进程已退出（例如被任务管理器/强杀），state 已自动清理，重新 `start` 即可 |
 
 快速连通性检查：
 
@@ -532,8 +588,8 @@ Release 产物大小参考：
 
 | 平台 | 默认 | `chrome-fp` |
 |------|------|-------------|
-| Windows x64 | 约 1.79 MiB | 约 2.09 MiB |
-| Linux x86_64 | 约 2.19 MiB | 约 2.60 MiB |
+| Windows x64 | 约 1.92 MiB | 约 2.22 MiB |
+| Linux x86_64 | 约 2.31 MiB | 约 2.72 MiB |
 
 `Cargo.toml` 的 release profile 使用 `opt-level = "s"`、`lto = "thin"`、`codegen-units = 1`、`panic = "abort"`、`strip = true`。
 
@@ -546,6 +602,8 @@ cargo test --features chrome-fp # 4 个 chrome 指纹单元测试 + 集成测试
 
 - 单元测试（`chrome-fp`）：基于真实 Chrome ClientHello 采样校验扩展集合/顺序/长度/ECH/keyshare 与 GREASE 联动、多次连接随机化，以及 `ChromeStream` 1 MiB 回显。
 - 集成测试 `tests/e2e.rs`：启动真实的 `rustunnel server` / `client` 进程，动态分配端口和临时目录，自动读取 `cert.der` 指纹；覆盖 TCP、UDP、SOCKS5、HTTP Host 路由、HTTPS SNI 透传、诱饵页回退以及 `raw` 传输。
+- 守护进程测试：`daemon_client_lifecycle` / `daemon_server_lifecycle` 覆盖后台 `start` / `status` / `stop` / `restart`、重复启动、重复绑定端口失败、陈旧 state 清理、错误 token 拒绝、日志不泄露 token、停止后端口释放；其中客户端测试使用后台 server + 后台 client 完成真实 TCP 回显。
+- 已分别在 Windows 与 WSL (Linux) 运行 `cargo test` 验证；WSL 下额外验证了 state 权限 `0600`、控制端口仅监听 `127.0.0.1`、后台 `SIGTERM` 与前台 `SIGINT` 优雅退出。详见 [`docs/daemon-mode.md`](docs/daemon-mode.md)。
 - 抓包验证：曾对 VPS `eth0:7443` 做抓包并驱动带 canary 的隧道流量，线上字节中 canary、`HTTP/1.1`、`Host:`、`127.0.0.1`、`OpenTarget`、`Sec-WebSocket` 等均 0 命中，且捕获的 ClientHello 解析为 Chrome 形状（16 套件、18 扩展、ECH、无 SNI）。
 
 ## 性能参考
@@ -562,7 +620,8 @@ cargo test --features chrome-fp # 4 个 chrome 指纹单元测试 + 集成测试
 ## 项目结构
 
 ```text
-src/main.rs      入口与子命令 (server <toml> / client <toml> / --version)
+src/main.rs      入口与子命令 (前台 server/client，后台 start|status|stop|restart，--version)
+src/daemon.rs    后台守护模式：脱离启动、state/log、回环控制通道与状态快照
 src/config.rs    TOML 配置模型与校验
 src/log.rs       简单 stdout/stderr 日志宏
 src/tls.rs       证书生成/加载、指纹、rustls 服务端配置、默认客户端校验器
@@ -575,6 +634,7 @@ src/socks5.rs    SOCKS5 服务端握手
 src/server.rs    TLS/WS 接入、会话与 yamux、TCP/UDP/HTTP(S)/SOCKS5 监听
 src/client.rs    重连循环、隧道会话、数据流打开与目标连接
 tests/e2e.rs     端到端集成测试
+docs/            设计与验收文档（daemon-mode.md）
 examples/        示例配置与 systemd 单元
 scripts/         Linux 构建脚本
 ```
@@ -588,4 +648,7 @@ scripts/         Linux 构建脚本
 - `http` / `https` 的域名匹配是归一化后的精确匹配，不支持通配符；HTTP 请求头上限 16 KiB。
 - `remote_port` 监听绑定 `0.0.0.0`（IPv4）；服务端 `bind` 使用 `ip:port` 解析。
 - 单个客户端会话主动上报代理列表；多客户端同时声明同一 `(协议, 端口)` 时后到者绑定失败。
+- 内置后台模式不注册系统服务、不开机自启、不做日志轮转或日志时间戳；后台长期运行建议使用绝对配置路径。开机自启：Linux 建议保持 systemd 前台运行 `rustunnel client /path/client.toml`（`Restart=always`），不要用 systemd 托管 `start`（`start` 就绪后即退出）；Windows 可用任务计划程序登录时执行 `rustunnel.exe client start "<绝对路径>"`，若进程受 job 限制则改用前台方式。若 Windows 进程所在 job 禁止 breakaway，守护进程可能随父 job 结束而退出。
+- `<config>.state` 含本机控制 token（Unix 权限 `0600`，Windows 依赖用户目录默认 ACL），与 `<config>.log` 均位于配置旁边；控制通道仅监听 `127.0.0.1` 随机端口，只支持状态查询和停止，不提供远程命令执行。
+- 陈旧 state 判定基于控制通道可达性，不校验 PID 进程身份；若本机安全软件拦截回环连接，`status` / `stop` 可能误判 stale 并删除 state，但不会杀掉守护进程。详见 [`docs/daemon-mode.md`](docs/daemon-mode.md)。
 - 仅面向个人自用场景，未实现多用户权限、流量配额、Web 管理面板。

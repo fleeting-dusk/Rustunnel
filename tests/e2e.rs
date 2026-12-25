@@ -546,3 +546,314 @@ fn tcp_roundtrip_over_raw() {
     s.read_exact(&mut echoed).unwrap();
     assert_eq!(echoed, payload);
 }
+
+fn run_cli(args: &[&str]) -> std::process::Output {
+    Command::new(BIN).args(args).output().unwrap()
+}
+
+fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if cond() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn kill_pid(pid: u32) {
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/F", "/PID", &pid.to_string()])
+            .output();
+    }
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill").args(["-9", &pid.to_string()]).output();
+    }
+}
+
+struct StopDaemonOnDrop {
+    role: &'static str,
+    config: PathBuf,
+}
+
+impl Drop for StopDaemonOnDrop {
+    fn drop(&mut self) {
+        if let Some(path) = self.config.to_str() {
+            let _ = Command::new(BIN).args([self.role, "stop", path]).output();
+        }
+    }
+}
+
+#[test]
+fn daemon_client_lifecycle() {
+    let mut seen = HashSet::new();
+    let sport = free_tcp_port(&mut seen);
+    let tcp_remote = free_tcp_port(&mut seen);
+    let echo_tcp = free_tcp_port(&mut seen);
+    spawn_tcp_echo(echo_tcp);
+
+    let dir = TempDir(
+        std::env::temp_dir().join(format!("rustunnel-daemon-e2e-{}", std::process::id())),
+    );
+    let _ = fs::remove_dir_all(&dir.0);
+    fs::create_dir_all(&dir.0).unwrap();
+    let dir_s = dir.0.to_string_lossy().replace('\\', "/");
+    let server_toml = dir.0.join("server.toml");
+    fs::write(
+        &server_toml,
+        format!(
+            "[server]\nbind = \"127.0.0.1:{sport}\"\ntoken = \"{TOKEN}\"\n\
+             data_dir = \"{dir_s}\"\ntransport = \"ws\"\npath = \"/ws\"\n"
+        ),
+    )
+    .unwrap();
+    let _server_guard = StopDaemonOnDrop {
+        role: "server",
+        config: server_toml.clone(),
+    };
+    let out = run_cli(&["server", "start", server_toml.to_str().unwrap()]);
+    assert!(out.status.success(), "server start failed: {out:?}");
+    let cert_path = dir.0.join("cert.der");
+    assert!(
+        wait_until(Duration::from_secs(10), || cert_path.exists()),
+        "server did not create cert.der"
+    );
+    wait_tcp(sport, Duration::from_secs(10));
+    let cert = fs::read(&cert_path).unwrap();
+    let digest = ring::digest::digest(&ring::digest::SHA256, &cert);
+    let fp: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    let client_toml = dir.0.join("client.toml");
+    fs::write(
+        &client_toml,
+        format!(
+            "[client]\nserver = \"127.0.0.1:{sport}\"\ntoken = \"{TOKEN}\"\n\
+             server_fingerprint = \"{fp}\"\ntransport = \"ws\"\npath = \"/ws\"\n\n\
+             [[proxy]]\nname = \"tcp\"\ntype = \"tcp\"\nlocal = \"127.0.0.1:{echo_tcp}\"\nremote_port = {tcp_remote}\n"
+        ),
+    )
+    .unwrap();
+    let cpath = client_toml.to_str().unwrap();
+    let state_path = PathBuf::from(format!("{cpath}.state"));
+    let log_path = PathBuf::from(format!("{cpath}.log"));
+    let _guard = StopDaemonOnDrop {
+        role: "client",
+        config: client_toml.clone(),
+    };
+
+    let out = run_cli(&["client", "status", cpath]);
+    assert_eq!(out.status.code(), Some(3), "status before start: {out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("not running"));
+
+    let out = run_cli(&["client", "start", cpath]);
+    assert!(out.status.success(), "start failed: {out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("started rustunnel client"),
+        "start stdout: {:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            fs::read_to_string(&log_path)
+                .unwrap_or_default()
+                .contains("connected:")
+        }),
+        "daemon client did not connect; log: {:?}",
+        fs::read_to_string(&log_path)
+    );
+    assert!(
+        !fs::read_to_string(&log_path).unwrap_or_default().contains(TOKEN),
+        "token leaked into client daemon log"
+    );
+
+    let out = run_cli(&["client", "status", cpath]);
+    assert!(out.status.success(), "status failed: {out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("running"), "status stdout: {stdout}");
+    assert!(stdout.contains("phase: connected"), "status stdout: {stdout}");
+    assert!(stdout.contains("session:"), "status stdout: {stdout}");
+
+    let out = run_cli(&["client", "start", cpath]);
+    assert!(!out.status.success(), "duplicate start should fail: {out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("already running"),
+        "duplicate stderr: {:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let mut s = connect(tcp_remote);
+    s.write_all(b"daemon e2e").unwrap();
+    let mut got = [0u8; 10];
+    s.read_exact(&mut got).unwrap();
+    assert_eq!(&got, b"daemon e2e");
+
+    let out = run_cli(&["client", "stop", cpath]);
+    assert!(out.status.success(), "stop failed: {out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("stopped"),
+        "stop stdout: {:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(!state_path.exists(), "state should be removed after stop");
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            TcpListener::bind(("127.0.0.1", tcp_remote)).is_ok()
+        }),
+        "remote port did not get released after stop"
+    );
+
+    let out = run_cli(&["client", "status", cpath]);
+    assert_eq!(out.status.code(), Some(3), "status after stop: {out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("not running"));
+    let out = run_cli(&["client", "stop", cpath]);
+    assert!(out.status.success(), "idempotent stop failed: {out:?}");
+
+    let out = run_cli(&["client", "start", cpath]);
+    assert!(out.status.success(), "second start failed: {out:?}");
+    assert!(
+        wait_until(Duration::from_secs(5), || state_path.exists()),
+        "state file missing after start"
+    );
+    let state: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    let pid = state["pid"].as_u64().unwrap() as u32;
+    kill_pid(pid);
+    let mut saw_stale = false;
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let out = run_cli(&["client", "status", cpath]);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if out.status.code() == Some(3) && stdout.contains("stale") {
+                saw_stale = true;
+                return true;
+            }
+            false
+        }),
+        "status did not report stale after kill (saw_stale={saw_stale})"
+    );
+    assert!(!state_path.exists(), "stale state should be removed");
+}
+
+#[test]
+fn daemon_server_lifecycle() {
+    let mut seen = HashSet::new();
+    let sport = free_tcp_port(&mut seen);
+    let dir = TempDir(
+        std::env::temp_dir().join(format!("rustunnel-daemon-server-e2e-{}", std::process::id())),
+    );
+    let _ = fs::remove_dir_all(&dir.0);
+    fs::create_dir_all(&dir.0).unwrap();
+    let dir_s = dir.0.to_string_lossy().replace('\\', "/");
+    let server_toml = dir.0.join("server.toml");
+    fs::write(
+        &server_toml,
+        format!(
+            "[server]\nbind = \"127.0.0.1:{sport}\"\ntoken = \"{TOKEN}\"\n\
+             data_dir = \"{dir_s}\"\ntransport = \"ws\"\npath = \"/ws\"\n"
+        ),
+    )
+    .unwrap();
+    let spath = server_toml.to_str().unwrap();
+    let _guard = StopDaemonOnDrop {
+        role: "server",
+        config: server_toml.clone(),
+    };
+
+    let out = run_cli(&["server", "start", spath]);
+    assert!(out.status.success(), "server start failed: {out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("started rustunnel server"),
+        "server start stdout: {:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    wait_tcp(sport, Duration::from_secs(10));
+
+    let out = run_cli(&["server", "status", spath]);
+    assert!(out.status.success(), "server status failed: {out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("running"), "server status: {stdout}");
+    assert!(stdout.contains("phase: listening"), "server status: {stdout}");
+    assert!(stdout.contains("listen: 127.0.0.1:"), "server status: {stdout}");
+
+    let state_path = PathBuf::from(format!("{spath}.state"));
+    let state: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    assert_eq!(state["role"], "server");
+    let ctrl_port = state["port"].as_u64().unwrap() as u16;
+    let mut ctrl = TcpStream::connect(("127.0.0.1", ctrl_port)).unwrap();
+    ctrl.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    ctrl.write_all(b"{\"token\":\"wrong\",\"cmd\":\"stop\"}\n").unwrap();
+    let mut buf = [0u8; 512];
+    let n = ctrl.read(&mut buf).unwrap();
+    let reply = String::from_utf8_lossy(&buf[..n]);
+    assert!(reply.contains("unauthorized"), "bad token reply: {reply}");
+    let out = run_cli(&["server", "status", spath]);
+    assert!(out.status.success(), "status after bad control request: {out:?}");
+
+    let out = run_cli(&["server", "start", spath]);
+    assert!(!out.status.success(), "duplicate server start should fail: {out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("already running"),
+        "duplicate server stderr: {:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let out = run_cli(&["server", "restart", spath]);
+    assert!(out.status.success(), "server restart failed: {out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("started rustunnel server"),
+        "server restart stdout: {:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    wait_tcp(sport, Duration::from_secs(10));
+    let out = run_cli(&["server", "status", spath]);
+    assert!(out.status.success(), "status after restart: {out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("running"));
+
+    let dup_toml = dir.0.join("server-dup.toml");
+    fs::write(
+        &dup_toml,
+        format!(
+            "[server]\nbind = \"127.0.0.1:{sport}\"\ntoken = \"{TOKEN}\"\n\
+             data_dir = \"{dir_s}\"\ntransport = \"ws\"\npath = \"/ws\"\n"
+        ),
+    )
+    .unwrap();
+    let dup_path = dup_toml.to_str().unwrap();
+    let out = run_cli(&["server", "start", dup_path]);
+    assert!(!out.status.success(), "duplicate bind start should fail: {out:?}");
+    assert!(
+        !PathBuf::from(format!("{dup_path}.state")).exists(),
+        "failed start left a state file"
+    );
+
+    let out = run_cli(&["server", "stop", spath]);
+    assert!(out.status.success(), "server stop failed: {out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("stopped"),
+        "server stop stdout: {:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let log_path = PathBuf::from(format!("{spath}.log"));
+    assert!(
+        !fs::read_to_string(&log_path).unwrap_or_default().contains(TOKEN),
+        "token leaked into server daemon log"
+    );
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{sport}").parse().unwrap();
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_err()
+        }),
+        "server port still accepting connections after stop"
+    );
+    assert!(
+        TcpListener::bind(("127.0.0.1", sport)).is_ok(),
+        "server port not released after stop"
+    );
+}

@@ -13,6 +13,7 @@ use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 use yamux::{Config as YamuxConfig, Connection, Mode};
 
 use crate::config::{ClientConfig, ProxyConfig};
+use crate::daemon::Control;
 use crate::log::{log_info, log_warn};
 use crate::proto::{self, ControlMsg, Hello, ProxyInfo};
 use crate::{secure, tls, ws, BoxError};
@@ -24,7 +25,7 @@ type TlsConn = crate::chrome::ChromeConnector;
 
 type OutReq = oneshot::Sender<Result<yamux::Stream, String>>;
 
-pub async fn run(cfg: ClientConfig) -> Result<(), BoxError> {
+pub async fn run(cfg: ClientConfig, control: Control) -> Result<(), BoxError> {
     #[cfg(not(feature = "chrome-fp"))]
     let connector = TlsConnector::from(tls::client_config(&cfg.client.server_fingerprint)?);
     #[cfg(feature = "chrome-fp")]
@@ -39,21 +40,35 @@ pub async fn run(cfg: ClientConfig) -> Result<(), BoxError> {
         proxies: cfg.proxy.iter().map(ProxyInfo::from).collect(),
     };
     let mut backoff_ms = 500u64;
+    let mut shutdown = Box::pin(crate::daemon::wait_shutdown(&control));
     loop {
+        control.set_phase("connecting");
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
+            _ = &mut shutdown => {
                 log_info!("shutting down");
                 return Ok(());
             }
-            res = run_once(&cfg, &connector, &token, &hello) => {
+            res = run_once(&cfg, &connector, &token, &hello, &control) => {
                 match res {
-                    Ok(()) => log_info!("session ended"),
-                    Err(e) => log_warn!("disconnected: {e}"),
+                    Ok(()) => {
+                        log_info!("session ended");
+                        control.set_disconnected(None);
+                    }
+                    Err(e) => {
+                        log_warn!("disconnected: {e}");
+                        control.set_disconnected(Some(e.to_string()));
+                    }
                 }
             }
         }
         log_warn!("reconnecting in {backoff_ms} ms");
-        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+        tokio::select! {
+            _ = &mut shutdown => {
+                log_info!("shutting down");
+                return Ok(());
+            }
+            _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+        }
         backoff_ms = (backoff_ms * 2).min(3000);
     }
 }
@@ -63,6 +78,7 @@ async fn run_once(
     connector: &TlsConn,
     token: &[u8],
     hello: &Hello,
+    control: &Control,
 ) -> Result<(), BoxError> {
     let server = cfg.client.server.as_str();
     let mut addrs = tokio::net::lookup_host(server)
@@ -84,7 +100,7 @@ async fn run_once(
     .map_err(|_| "tls handshake timed out")?
     .map_err(|e| format!("tls handshake: {e}"))?;
     if cfg.client.transport == "raw" {
-        return run_secure(tls_stream, token, hello, &cfg.proxy).await;
+        return run_secure(tls_stream, token, hello, &cfg.proxy, control).await;
     }
     let ws_stream = tokio::time::timeout(
         Duration::from_secs(8),
@@ -93,7 +109,7 @@ async fn run_once(
     .await
     .map_err(|_| "ws handshake timed out")?
     .map_err(|e| format!("ws handshake: {e}"))?;
-    run_secure(ws_stream, token, hello, &cfg.proxy).await
+    run_secure(ws_stream, token, hello, &cfg.proxy, control).await
 }
 
 async fn run_secure<S>(
@@ -101,6 +117,7 @@ async fn run_secure<S>(
     token: &[u8],
     hello: &Hello,
     proxies: &[ProxyConfig],
+    control: &Control,
 ) -> Result<(), BoxError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -113,7 +130,7 @@ where
     .map_err(|_| "auth timed out")?
     .map_err(|e| format!("auth: {e}"))?;
     let mut conn = Connection::new(secure.compat(), YamuxConfig::default(), Mode::Client);
-    let control = poll_fn(|cx| conn.poll_new_outbound(cx))
+    let control_stream = poll_fn(|cx| conn.poll_new_outbound(cx))
         .await
         .map_err(|e| format!("open control stream: {e}"))?;
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<OutReq>();
@@ -155,19 +172,20 @@ where
         })
         .await
     });
-    let result = session_main(control, hello, proxies, out_tx, &mut driver).await;
+    let result = session_main(control_stream, hello, proxies, out_tx, &mut driver, control).await;
     driver.abort();
     result
 }
 
 async fn session_main(
-    control: yamux::Stream,
+    control_stream: yamux::Stream,
     hello: &Hello,
     proxies: &[ProxyConfig],
     out_tx: mpsc::UnboundedSender<OutReq>,
     driver: &mut tokio::task::JoinHandle<Result<(), String>>,
+    control: &Control,
 ) -> Result<(), BoxError> {
-    let (rd, mut wr) = tokio::io::split(control.compat());
+    let (rd, mut wr) = tokio::io::split(control_stream.compat());
     let mut lines = BufReader::new(rd).lines();
     proto::send_control(&mut wr, &ControlMsg::Hello(hello.clone()))
         .await
@@ -185,6 +203,7 @@ async fn session_main(
                 a.session,
                 a.server_version
             );
+            control.set_connected(&a.session);
         }
         ControlMsg::Error { message } => return Err(format!("server error: {message}").into()),
         other => return Err(format!("unexpected server reply: {other:?}").into()),
