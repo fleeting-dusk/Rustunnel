@@ -134,7 +134,14 @@ rustunnel client client.toml
 [rustunnel] proxy ssh: tcp listening on 0.0.0.0:2222
 ```
 
-如需让客户端后台常驻，使用 `rustunnel client start client.toml`，详见[后台运行（守护进程模式）](#后台运行守护进程模式)。
+如需让客户端后台常驻（推荐日常使用）：
+
+```sh
+rustunnel client start client.toml    # Windows 使用 rustunnel.exe client start client.toml
+rustunnel client status client.toml   # phase: connected 表示隧道已连上
+```
+
+后台日志写到 `client.toml.log`，完整命令与示例见[后台运行（守护进程模式）](#后台运行守护进程模式)。
 
 ### 5. 使用
 
@@ -252,6 +259,61 @@ rustunnel <server|client> restart <config.toml>
 - 前台命令 `rustunnel client <toml>` / `rustunnel server <toml>` 行为不变，`Ctrl+C`（Unix 下还包括 `SIGTERM`）可优雅退出。
 - 后台模式下请在配置里使用绝对路径：子进程工作目录继承自执行 `start` 时的目录。
 - 开机自启：Linux 建议继续用 systemd 前台运行（`ExecStart=... client /path/client.toml`、`Restart=always`），不要用 systemd 托管 `start`；Windows 可用任务计划程序在登录时运行 `rustunnel.exe client start "<绝对路径>"`。
+
+#### 后台运行用法示例
+
+客户端（Windows PowerShell，建议使用绝对路径）：
+
+```powershell
+cd D:\rustunnel
+.\rustunnel.exe client start D:\rustunnel\client.toml
+# started rustunnel client (pid 1234), log: D:\rustunnel\client.toml.log
+
+.\rustunnel.exe client status D:\rustunnel\client.toml
+# rustunnel client: running (pid 1234, uptime 12s)
+#   phase: connected
+#   session: 95adca4401cf72f3
+#   log: D:\rustunnel\client.toml.log
+
+# 实时查看日志（Ctrl+C 退出跟踪，不影响后台进程）
+Get-Content -Wait D:\rustunnel\client.toml.log
+
+# 修改配置后重启，或停止并释放服务端监听
+.\rustunnel.exe client restart D:\rustunnel\client.toml
+.\rustunnel.exe client stop D:\rustunnel\client.toml
+```
+
+客户端（Linux）：
+
+```sh
+./rustunnel client start /opt/rustunnel/client.toml
+./rustunnel client status /opt/rustunnel/client.toml
+tail -f /opt/rustunnel/client.toml.log
+./rustunnel client restart /opt/rustunnel/client.toml
+./rustunnel client stop /opt/rustunnel/client.toml
+```
+
+服务端（Linux 示例，Windows 将 `./rustunnel` 换成 `rustunnel.exe`）：
+
+```sh
+./rustunnel server start /opt/rustunnel/server.toml
+# started rustunnel server (pid 2345), log: /opt/rustunnel/server.toml.log
+
+./rustunnel server status /opt/rustunnel/server.toml
+# rustunnel server: running (pid 2345, uptime 5s)
+#   phase: listening
+#   listen: 0.0.0.0:7443
+#   log: /opt/rustunnel/server.toml.log
+
+./rustunnel server stop /opt/rustunnel/server.toml
+```
+
+使用要点：
+
+- `start` 输出 `started ...` 即守护进程已就绪并继续在后台运行；Windows 下无控制台窗口，关闭当前终端不会结束进程（除非进程受禁止 breakaway 的 job 限制）。
+- `start` 成功只表示守护进程就绪；判断隧道是否可用看 `status` 的 `phase`：客户端为 `connected`、服务端为 `listening` 即正常。若处于 `connecting` / `reconnecting`，查看 `last_error` 和 `<config>.log`。
+- 脚本中可用退出码判断状态：`status` 返回 `0` 表示运行中，返回 `3` 表示未运行（若存在陈旧 state 会同时清理）。
+- 客户端重启后会重新向服务端注册监听端口；`stop` 后服务端创建的监听会自动回收。
 
 完整设计、安全边界与验收记录见 [`docs/daemon-mode.md`](docs/daemon-mode.md)。
 
